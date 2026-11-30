@@ -3,3 +3,5 @@ task/
 .env.local
 api/data/
 dist/
+.DS_Store
+Thumbs.db

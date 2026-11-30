@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { zipSync } from 'fflate';
-import { agentDirs, findAgentSessions } from './lib/sessions.mjs';
+import { agentDirs, findAgentSessionsDetailed } from './lib/sessions.mjs';
 import { readEnv, runCli, standFetch } from './lib/stand.mjs';
 
 const defaultRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -34,12 +34,14 @@ function hasBaseTag(root) {
 }
 
 /** Собирает архив: изменения относительно task-base, неотслеживаемые файлы, история агентов. */
+const JUNK_FILES = ['.DS_Store', 'Thumbs.db'];
 const EXCLUDED = ['task', 'api/data', 'node_modules', 'dist', '.git'];
 
 /** Файлы, которые никогда не уходят в архив, что бы ни говорил .gitignore. */
 function isExcluded(rel) {
   const parts = toPosix(rel).split('/');
   if (parts.length === 1 && parts[0] === '.env.local') return true;
+  if (JUNK_FILES.includes(parts[parts.length - 1])) return true;
   const posix = parts.join('/');
   if (EXCLUDED.some((dir) => posix === dir || posix.startsWith(`${dir}/`))) return true;
   return parts.some((p) => p === 'node_modules' || p === 'dist' || p === '.git');
@@ -83,9 +85,12 @@ export async function buildSubmission({ root, homeDir = homedir(), maxBytes = MA
   const status = git(root, ['-c', 'core.quotepath=false', 'status', '--short']).toString('utf8');
   addBytes('git-log.txt', `# git log --oneline ${BASE_TAG}..HEAD\n${log}\n# git status --short\n${status}`);
 
-  const sessions = findAgentSessions({ root, homeDir });
+  const found = await findAgentSessionsDetailed({ root, homeDir });
+  const sessions = found.map((s) => s.file);
   const dirs = agentDirs(homeDir);
-  for (const file of sessions) {
+  const warnings = [];
+  for (const { file, startedIn } of found) {
+    if (startedIn) warnings.push(`Сессия ${path.basename(file)} начата в папке ${startedIn}: в архив попадёт вся её история`);
     const kind = file.startsWith(dirs.claude + path.sep) ? 'claude' : 'codex';
     addFile(`sessions/${kind}/${toPosix(path.relative(dirs[kind], file))}`, file);
   }
@@ -105,7 +110,7 @@ export async function buildSubmission({ root, homeDir = homedir(), maxBytes = MA
   return {
     files: entries.map((e) => ({ name: e.name, bytes: e.size })),
     zip,
-    warnings: sessions.length ? [] : ['История сессий агента не найдена'],
+    warnings: sessions.length ? warnings : ['История сессий агента не найдена'],
     sessions: sessions.length,
   };
 }

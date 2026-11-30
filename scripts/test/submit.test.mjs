@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -49,9 +49,8 @@ function git(root, ...args) {
 }
 
 /** Временный репозиторий: коммит, тег task-base, затем правки. */
-function makeRepo() {
-  const root = join(tmp, 'repo');
-  mkdirSync(root);
+function makeRepo(root = join(tmp, 'repo')) {
+  mkdirSync(root, { recursive: true });
   git(root, 'init', '-q');
   git(root, 'config', 'user.name', 'Test');
   git(root, 'config', 'user.email', 'test@example.com');
@@ -68,33 +67,175 @@ function makeRepo() {
   return root;
 }
 
-test('finds sessions by cwd, including nested dirs and paths with spaces and Cyrillic', () => {
+test('finds sessions by cwd, including nested dirs and paths with spaces and Cyrillic', async () => {
   const root = join(tmp, 'Мои проекты', 'test ai');
   mkdirSync(root, { recursive: true });
   const a = claudeSession('a.jsonl', root);
   const b = claudeSession('b.jsonl', join(root, 'web'));
   claudeSession('c.jsonl', join(tmp, 'Мои проекты', 'другая папка'));
   claudeSession('d.jsonl', `${root}-sibling`);
-  const found = findAgentSessions({ root, homeDir });
+  const found = await findAgentSessions({ root, homeDir });
   assert.deepEqual(found, [a, b].sort());
 });
 
-test('finds nested sub-session files and honours CLAUDE_CONFIG_DIR', () => {
+/** Файл сессии из заданных cwd по порядку строк. */
+function sessionFile(file, cwds, key = 'cwd') {
+  const body = cwds.map((cwd, i) => line(key === 'cwd' ? { type: 'user', cwd, n: i } : { type: 'event', payload: { cwd } })).join('');
+  write(file, body);
+  return file;
+}
+
+test('session started in the parent folder is found and warned about', async () => {
+  const parent = join(tmp, 'testcase');
+  const root = join(parent, 'testai');
+  mkdirSync(root, { recursive: true });
+  const file = join(homeDir, '.claude', 'projects', '-parent', 'late.jsonl');
+  sessionFile(file, [...Array(40).fill(parent), ...Array(10).fill(root)]);
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]);
+  const { warnings } = await buildSubmission({ root: makeRepo(root), homeDir });
+  assert.ok(warnings.includes(`Сессия late.jsonl начата в папке ${parent}: в архив попадёт вся её история`), warnings.join('|'));
+});
+
+test('session that never enters the project is not found', async () => {
+  const parent = join(tmp, 'testcase');
+  const root = join(parent, 'testai');
+  mkdirSync(root, { recursive: true });
+  sessionFile(join(homeDir, '.claude', 'projects', 'p', 'a.jsonl'), Array(50).fill(parent));
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), []);
+});
+
+test('session in a sibling folder sharing a prefix is not found, even late in the file', async () => {
+  const root = join(tmp, 'testai');
+  sessionFile(join(homeDir, '.claude', 'projects', 'p', 'a.jsonl'), [...Array(40).fill(tmp), `${root}-2`, `${root}-2/web`]);
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), []);
+});
+
+test('codex payload.cwd matching late in the file is found', async () => {
+  const root = join(tmp, 'repo');
+  const file = join(homeDir, '.codex', 'sessions', '2026', 'rollout-late.jsonl');
+  sessionFile(file, [...Array(60).fill(tmp), root], 'payload');
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]);
+});
+
+test('a 9 MB first line without cwd does not hide a later matching line', async () => {
+  const root = join(tmp, 'repo');
+  const file = join(homeDir, '.claude', 'projects', 'p', 'longfirst.jsonl');
+  write(file, `${'x'.repeat(9 * 1024 * 1024)}\n${line({ type: 'user', cwd: root })}`);
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]);
+});
+
+test('a only-cwd line longer than the line cap is ignored without errors', async () => {
+  const root = join(tmp, 'repo');
+  const file = join(homeDir, '.claude', 'projects', 'p', 'huge.jsonl');
+  write(file, line({ type: 'user', cwd: root, text: 'y'.repeat(9 * 1024 * 1024) }) + line({ type: 'user', cwd: tmp }));
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), []);
+});
+
+test('matching last line without trailing newline and CRLF endings are found', async () => {
+  const root = join(tmp, 'repo');
+  const noNl = join(homeDir, '.claude', 'projects', 'p', 'nonl.jsonl');
+  const crlf = join(homeDir, '.claude', 'projects', 'p', 'crlf.jsonl');
+  write(noNl, line({ cwd: tmp }) + JSON.stringify({ cwd: root }));
+  write(crlf, `${JSON.stringify({ cwd: tmp })}\r\n${JSON.stringify({ cwd: root })}\r\n`);
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [crlf, noNl].sort());
+});
+
+test('multi-byte characters split across chunk boundaries do not break matching', async () => {
+  const root = join(tmp, 'Мои проекты');
+  const file = join(homeDir, '.claude', 'projects', 'p', 'utf.jsonl');
+  write(file, line({ cwd: tmp, text: 'ж'.repeat(100001) }) + line({ cwd: root }));
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]);
+});
+
+test('root mentioned only in message text is not a match', async () => {
+  const root = join(tmp, 'repo');
+  const file = join(homeDir, '.claude', 'projects', 'p', 'text.jsonl');
+  write(file, line({ type: 'user', message: { content: `посмотри ${root}/api` }, cwd: join(tmp, 'elsewhere') }));
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), []);
+});
+
+test('"cwd":"root" inside an escaped string value is not a match', async () => {
+  const root = join(tmp, 'repo');
+  const file = join(homeDir, '.claude', 'projects', 'p', 'escaped.jsonl');
+  write(file, line({ type: 'tool_result', output: `{"cwd":${JSON.stringify(root)}}`, cwd: join(tmp, 'elsewhere') }));
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), []);
+});
+
+test('time filter: file older than since is skipped, newer is found', async () => {
+  const root = join(tmp, 'repo');
+  const oldFile = claudeSession('old.jsonl', root);
+  const newFile = claudeSession('new.jsonl', root);
+  const now = Date.now();
+  utimesSync(oldFile, new Date(now - 3_600_000), new Date(now - 3_600_000));
+  utimesSync(newFile, new Date(now), new Date(now));
+  assert.deepEqual(await findAgentSessions({ root, homeDir, since: now - 1_800_000 + 60_000 }), [newFile]);
+});
+
+test('time filter uses .git/description mtime of the root and is off without it', async () => {
+  const root = join(tmp, 'repo');
+  mkdirSync(join(root, '.git'), { recursive: true });
+  const file = claudeSession('a.jsonl', root);
+  const now = Date.now();
+  utimesSync(file, new Date(now - 3_600_000), new Date(now - 3_600_000));
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]); // description нет
+  write(join(root, '.git', 'description'), 'x');
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), []); // репозиторий моложе сессии
+});
+
+test('raw filter finds a path straddling the 64 KiB chunk boundary', async () => {
+  const root = join(tmp, 'repo');
+  const file = join(homeDir, '.claude', 'projects', 'p', 'edge.jsonl');
+  const filler = `{"p":"${'x'.repeat(65514)}"}\n`;
+  const body = filler + line({ cwd: root });
+  const offset = Buffer.from(body).indexOf(root);
+  assert.ok(offset < 65536 && offset + root.length > 65536, `offset ${offset}`);
+  write(file, body);
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]);
+});
+
+test('Windows-style root is still matched case-insensitively', async () => {
+  const root = 'C:\\Users\\Me\\Proj';
+  const file = claudeSession('win.jsonl', 'c:\\users\\me\\proj\\web');
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]);
+});
+
+test('scanning many large non-matching files is fast', async () => {
+  const root = join(tmp, 'repo');
+  const filler = line({ type: 'assistant', cwd: tmp, text: 'z'.repeat(60) }).repeat(7000);
+  for (let i = 0; i < 40; i++) write(join(homeDir, '.claude', 'projects', 'p', `big${i}.jsonl`), filler);
+  const hit = claudeSession('hit.jsonl', root);
+  const started = Date.now();
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [hit]);
+  const ms = Date.now() - started;
+  assert.ok(ms < 1500, `${ms} ms`);
+});
+
+test('large file with a single matching line at the end is found', async () => {
+  const root = join(tmp, 'repo');
+  const file = join(homeDir, '.claude', 'projects', 'p', 'big.jsonl');
+  const filler = line({ type: 'assistant', cwd: tmp, text: 'x'.repeat(1000) });
+  write(file, filler.repeat(5000) + line({ type: 'user', cwd: root }));
+  const started = Date.now();
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]);
+  assert.ok(Date.now() - started < 5000);
+});
+
+test('finds nested sub-session files and honours CLAUDE_CONFIG_DIR', async () => {
   const root = join(tmp, 'repo');
   const cfg = join(tmp, 'cfg');
   process.env.CLAUDE_CONFIG_DIR = cfg;
   const nested = join(cfg, 'projects', 'p', 'sess', 'subagents', 'agent.jsonl');
   write(nested, line({ cwd: root }));
   claudeSession('ignored.jsonl', root); // лежит в ~/.claude, а не в CLAUDE_CONFIG_DIR
-  assert.deepEqual(findAgentSessions({ root, homeDir }), [nested]);
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [nested]);
 });
 
-test('skips non-JSON lines and unrelated files silently', () => {
+test('skips non-JSON lines and unrelated files silently', async () => {
   const root = join(tmp, 'repo');
   const file = join(homeDir, '.claude', 'projects', 'p', 'a.jsonl');
   write(file, `не json\n{broken\n${line({ cwd: root })}`);
   write(join(homeDir, '.claude', 'projects', 'p', 'note.txt'), line({ cwd: root }));
-  assert.deepEqual(findAgentSessions({ root, homeDir }), [file]);
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [file]);
 });
 
 test('matches Windows-style cwd case-insensitively', () => {
@@ -107,13 +248,13 @@ test('matches Windows-style cwd case-insensitively', () => {
   assert.equal(isInside('/home/me/proj', '/home/Me/proj'), false);
 });
 
-test('codex session with payload.cwd is found', () => {
+test('codex session with payload.cwd is found', async () => {
   const root = join(tmp, 'repo');
   const hit = join(homeDir, '.codex', 'sessions', '2026', '01', '02', 'rollout-1.jsonl');
   const miss = join(homeDir, '.codex', 'sessions', '2026', '01', '02', 'rollout-2.jsonl');
   write(hit, line({ type: 'session_meta', payload: { cwd: join(root, 'api') } }));
   write(miss, line({ type: 'session_meta', payload: { cwd: join(tmp, 'other') } }));
-  assert.deepEqual(findAgentSessions({ root, homeDir }), [hit]);
+  assert.deepEqual(await findAgentSessions({ root, homeDir }), [hit]);
 });
 
 test('submission has diff.patch, untracked file, git-log.txt, meta.json; no node_modules, no task/', async () => {
@@ -353,6 +494,16 @@ test('never packs .env.local, task/, api/data/, node_modules/, dist/ even if .gi
   assert.deepEqual(untracked, ['untracked/api/src/ok.txt', 'untracked/new.txt'].sort());
 });
 
+test('never packs .DS_Store or Thumbs.db, but packs files that merely contain the name', async () => {
+  const root = makeRepo();
+  write(join(root, '.gitignore'), '');
+  for (const f of ['.DS_Store', 'api/.DS_Store', 'web/src/Thumbs.db', 'Thumbs.db']) write(join(root, f), 'junk');
+  write(join(root, 'notes.DS_Store.md'), 'keep');
+  const { files } = await buildSubmission({ root, homeDir });
+  const untracked = files.map((f) => f.name).filter((n) => n.startsWith('untracked/')).sort();
+  assert.deepEqual(untracked, ['untracked/new.txt', 'untracked/notes.DS_Store.md']);
+});
+
 test('untracked symlinks are not followed', async () => {
   const root = makeRepo();
   const outside = join(tmp, 'outside.txt');
@@ -374,11 +525,11 @@ test('raw size over the limit throws even when the zip would fit', async () => {
   });
 });
 
-test('finds sessions whose cwd is the real path of a symlinked root', () => {
+test('finds sessions whose cwd is the real path of a symlinked root', async () => {
   const real = join(tmp, 'real');
   mkdirSync(real);
   const link = join(tmp, 'link');
   symlinkSync(real, link);
   const file = claudeSession('a.jsonl', realpathSync(real));
-  assert.deepEqual(findAgentSessions({ root: link, homeDir }), [file]);
+  assert.deepEqual(await findAgentSessions({ root: link, homeDir }), [file]);
 });
