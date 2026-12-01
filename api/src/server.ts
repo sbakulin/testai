@@ -6,7 +6,7 @@ import { migrate, openDb } from './db.js';
 import { createMockpayClient } from './mockpay.js';
 import { createReceipts } from './receipts.js';
 
-const PORT = 3000;
+const PORT = Number(process.env.API_PORT ?? 3000);
 const config = loadConfig();
 
 let app;
