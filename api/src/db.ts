@@ -5,6 +5,8 @@ export function openDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
+  // База открыта и у сервиса, и у скриптов: ждём снятия блокировки, а не падаем сразу
+  db.exec('PRAGMA busy_timeout = 5000');
   return db;
 }
 
